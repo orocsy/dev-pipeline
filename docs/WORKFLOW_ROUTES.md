@@ -16,3 +16,9 @@ Dev-pipeline chooses a route and composes existing commands. External skills sup
 | Evidence and practice updates | learn → consolidate-lessons → distribution according to project authority | Observed incident and link, reusable rule, counterexample and checked upstream version |
 
 For technical SEO choose engineering-craft's `technical-seo-audit`; for browser or server performance choose `web-performance-audit`. Stack-specific advice comes from the matched external skills, such as Vercel's React guidance. Project-specific URLs, evidence, credentials and deployment decisions belong in the project. Shared release briefings use [Delivery evidence](DELIVERY_EVIDENCE.md). No route expands the user's authority to deploy, dispatch agents, or modify an unrelated system.
+
+When a platform is still rechecking a resolved site problem, close the engineering
+repair with the live evidence and leave the platform result open. Resume the
+platform investigation when its report, exact URL status or recent crawl changes,
+or when the site failure can be reproduced. Use the [delivery rules](../commands/deliver.md)
+to avoid duplicate CI runs and combine related releases.
