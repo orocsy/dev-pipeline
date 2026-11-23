@@ -4,8 +4,18 @@ description: Commit, push, PR, code review, and smart auto-deploy to detected pl
 
 # Development Pipeline: Deliver Phase
 
-You are shipping completed implementation work — commit, push, PR, review, then auto-deploy.
-All steps are pre-approved. Do not ask for permission. Run to completion.
+Use the delivery actions authorized for the current task. A handoff push, a CI run,
+and a deployment are separate actions. Check which workflows a push will trigger.
+If the task calls for local validation and a remote handoff without CI, use the
+repository's supported skip mechanism and keep required checks pending until the
+next authorized integration run.
+
+Before dispatching, check the existing run for the same source, inputs, target
+and purpose. Reuse its evidence when it still applies. Retry a failed step only
+when the failure is understood or the retry can distinguish a specific cause.
+Batch related changes for one authorized release. When an unchanged external
+report is the only pending result, follow that report's update rather than
+rebuilding the application.
 
 ---
 
@@ -452,3 +462,7 @@ Production smoke: ✅ N/N passed (after 5min stabilisation)
 ```
 
 Update `task_plan.md` with all phases complete.
+
+## Delivery briefing
+
+Before reporting success, apply the [delivery evidence](../docs/DELIVERY_EVIDENCE.md) reader check to each user-visible claim. Link the actual verification and name what still needs an external result.
