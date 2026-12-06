@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import glob
+import hashlib
 import json
 import os
 import re
@@ -219,6 +220,57 @@ def commit_subject(cmd: str) -> str:
     if m:
         return m.group(2).strip().splitlines()[0] if m.group(2).strip() else ""
     return "(message from editor or file)"
+
+
+def decode_codex_output(out) -> tuple[str, bool]:
+    """Extract unescaped text and structured error status from Codex tool output."""
+    parts: list[str] = []
+    is_err = False
+
+    def inspect_text(s: str) -> None:
+        nonlocal is_err
+        parts.append(s)
+        st = s.strip()
+        if st.startswith("{") and st.endswith("}"):
+            try:
+                obj = json.loads(st)
+                if isinstance(obj, dict) and obj.get("exit_code") not in (None, 0):
+                    is_err = True
+            except ValueError:
+                pass
+
+    if isinstance(out, str):
+        inspect_text(out)
+    elif isinstance(out, dict):
+        if out.get("exit_code") not in (None, 0):
+            is_err = True
+        if isinstance(out.get("output"), str):
+            inspect_text(out["output"])
+        elif isinstance(out.get("text"), str):
+            inspect_text(out["text"])
+        else:
+            parts.append(json.dumps(out, ensure_ascii=False))
+    elif isinstance(out, list):
+        for item in out:
+            if isinstance(item, dict):
+                if item.get("exit_code") not in (None, 0):
+                    is_err = True
+                if isinstance(item.get("text"), str):
+                    inspect_text(item["text"])
+                elif isinstance(item.get("content"), str):
+                    inspect_text(item["content"])
+                else:
+                    parts.append(json.dumps(item, ensure_ascii=False))
+            elif isinstance(item, str):
+                inspect_text(item)
+    elif out is not None:
+        parts.append(str(out))
+
+    text = "\n".join(parts)
+    if not is_err:
+        if EXIT_CODE_NONZERO_RX.search(text) or re.search(r'"exit_code"\s*:\s*[1-9]\d*', text):
+            is_err = True
+    return text, is_err
 
 
 def project_of_cwd(cwd: str) -> str:
@@ -471,8 +523,9 @@ class Burst:
         if not isinstance(p, dict):
             return
         if t in ("session_meta", "turn_context"):
-            if p.get("session_id"):
-                self.session = str(p["session_id"])
+            sid = p.get("session_id") or (p.get("id") if t == "session_meta" else None)
+            if sid:
+                self.session = str(sid)
             if p.get("cwd"):
                 self._maybe_set_project_from_path(str(p["cwd"]))
             if p.get("git_branch"):
@@ -529,15 +582,7 @@ class Burst:
                 self.tool_use({"id": call_id, "name": raw_name, "input": inp})
         elif pt in ("function_call_output", "custom_tool_call_output"):
             call_id = str(p.get("call_id") or "")
-            out = p.get("output")
-            text = out if isinstance(out, str) else json.dumps(out, ensure_ascii=False) if out is not None else ""
-            is_err = False
-            if isinstance(out, dict) and out.get("exit_code") not in (None, 0):
-                is_err = True
-            elif EXIT_CODE_NONZERO_RX.search(text):
-                is_err = True
-            elif re.search(r'"exit_code"\s*:\s*[1-9]\d*', text):
-                is_err = True
+            text, is_err = decode_codex_output(p.get("output"))
             self.tool_result({"tool_use_id": call_id, "content": text, "is_error": is_err})
 
     def _record_antigravity(self, r: dict) -> None:
@@ -665,7 +710,10 @@ class Burst:
     def entry_id(self) -> str:
         if self.source == "claude":
             return f"W-{self.session[:8]}-{self.start_offset}"
-        return f"W-{self.source}-{self.session[:8]}-{self.start_offset}"
+        # Hash full session + path so rollout-* filenames never collide across sessions
+        key = f"{self.source}:{self.session}:{os.path.abspath(self.path)}"
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:10]
+        return f"W-{self.source}-{digest}-{self.start_offset}"
 
     def to_event(self, recipes_lib) -> dict:
         sigs = sorted(self.err_sigs.items(), key=lambda kv: -kv[1][0])

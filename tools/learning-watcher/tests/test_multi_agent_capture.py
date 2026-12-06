@@ -168,6 +168,30 @@ class MultiAgentCaptureTests(unittest.TestCase):
         self.assertNotIn(FAKE_KEY, journal)
         self.assertNotIn(SECRET_NAME, journal)
 
+    def test_codex_rollout_ids_do_not_collide_and_content_block_errors_decode(self):
+        t = lambda m: f"2099-06-01T12:{m:02d}:00.000Z"
+        for idx in (1, 2):
+            f = os.path.join(self.codex_dir, "2099", "06", "01", f"rollout-2099-06-01-session{idx}.jsonl")
+            write_jsonl(f, [
+                {"type": "session_meta", "timestamp": t(0),
+                 "payload": {"id": f"unique-codex-{idx}", "cwd": f"/work/projects/app{idx}"}},
+                {"type": "response_item", "timestamp": t(1),
+                 "payload": {"type": "message", "role": "user",
+                             "content": [{"type": "input_text", "text": f"Run tests for app{idx}"}]}},
+                {"type": "response_item", "timestamp": t(2),
+                 "payload": {"type": "custom_tool_call", "call_id": f"c{idx}", "name": "exec",
+                             "input": json.dumps({"cmd": "pytest tests/test_core.py"})}},
+                {"type": "response_item", "timestamp": t(3),
+                 "payload": {"type": "custom_tool_call_output", "call_id": f"c{idx}",
+                             "output": [{"type": "input_text", "text": json.dumps({"exit_code": 1, "output": "FAIL"})}]}},
+            ])
+        self.run_capture("--sources", "codex")
+        evs = self.load_events()
+        self.assertEqual(len(evs), 2, "both rollout files must produce distinct events")
+        self.assertNotEqual(evs[0]["id"], evs[1]["id"])
+        for ev in evs:
+            self.assertEqual(ev["errors_total"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

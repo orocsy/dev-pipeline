@@ -44,13 +44,18 @@ ag = pathlib.Path(sys.argv[1])
 cs = pathlib.Path(sys.argv[2])
 cr = pathlib.Path(sys.argv[3])
 
-# Antigravity plugin manifest, hooks, rules, agents, skills
+# Antigravity plugin manifest, hooks, rules, agents, skills, tools
 pj = json.loads((ag / "plugin.json").read_text())
 assert pj["name"] == "dev-pipeline"
 hj = json.loads((ag / "hooks.json").read_text())
 assert "dev-pipeline-guards" in hj
 assert (ag / "rules/dev-pipeline.md").stat().st_size < 24576
 assert (ag / "skills/dp-seo/SKILL.md").is_file()
+assert (ag / "tools/run-craft-gates.sh").is_file()
+assert (ag / "tools/resolve-feature-doc.sh").is_file()
+assert (ag / "tools/pipeline-pointer-valid.sh").is_file()
+assert "tools/run-craft-gates.sh" in (ag / "skills/dp-validate/SKILL.md").read_text()
+assert "tools/run-craft-gates.sh" in (ag / "skills/dp-review/SKILL.md").read_text()
 assert not (ag / "skills/excalidraw-diagram-generator").exists(), "shared skill should be skipped"
 agents = list((ag / "agents").glob("*.md"))
 assert len(agents) == 11, f"expected 11 agents, got {len(agents)}"
@@ -58,11 +63,13 @@ for a in agents:
     txt = a.read_text()
     assert "subagent: true" in txt and "mainAgent: false" in txt and "tools: [" in txt, a.name
 
-# Codex managed skills & untouched unrelated skill
+# Codex managed skills & untouched unrelated skill + exported craft runner
 assert (cs / "unrelated-user-skill/SKILL.md").read_text() == "keep me\n"
 assert (cs / "dp-seo/SKILL.md").is_file()
 assert not (cs / "excalidraw-diagram-generator").exists(), "shared skill should be skipped in codex"
 assert (cr / "AGENTS.dev-pipeline.md").is_file()
+assert (cr / "tools/run-craft-gates.sh").is_file()
+assert ".codex/dev-pipeline/tools/run-craft-gates.sh" in (cs / "dp-validate/SKILL.md").read_text()
 
 # Behavioral test of generated Antigravity hooks
 def run_hook(name, payload):
@@ -74,7 +81,7 @@ with tempfile.TemporaryDirectory() as td:
     assert run_hook("session-start.sh", {"cwd": td}) == {}
     assert run_hook("stop-review-guard.sh", {"cwd": td, "continuationActive": False}) == {}
 
-    subprocess.run(["git", "init", "-q", td], check=True)
+    subprocess.run(["git", "init", "-q", "-b", "feat/x", td], check=True)
     subprocess.run(["git", "-C", td, "config", "user.email", "test-bot"], check=True)
     subprocess.run(["git", "-C", td, "config", "user.name", "t"], check=True)
     (pathlib.Path(td) / "f.txt").write_text("x\n")
@@ -82,19 +89,42 @@ with tempfile.TemporaryDirectory() as td:
     subprocess.run(["git", "-C", td, "commit", "-q", "-m", "init"], check=True)
     sha = subprocess.check_output(["git", "-C", td, "rev-parse", "HEAD"], text=True).strip()
 
+    # Stale pointer from another branch must NOT be injected as active pipeline
     cdir = pathlib.Path(td) / ".claude"
     cdir.mkdir()
-    (cdir / "pipeline-state.json").write_text(json.dumps({"task": "demo", "branch": "feat/x", "phase": "7"}))
+    (cdir / "pipeline-state.json").write_text(json.dumps({"task": "old", "branch": "feat/other", "phase": "7"}))
+    assert run_hook("session-start.sh", {"cwd": td}) == {}, "stale wrong-branch pointer should be ignored"
+
+    # Tracked execution handoff takes precedence even without a valid local pointer
+    ddir = pathlib.Path(td) / "docs/demo"
+    ddir.mkdir(parents=True)
+    (ddir / "EXECUTION.md").write_text("# Execution\n\nBranch: `feat/x`\n")
+    subprocess.run(["git", "-C", td, "add", "docs/demo/EXECUTION.md"], check=True)
+    subprocess.run(["git", "-C", td, "commit", "-q", "-m", "add execution handoff"], check=True)
+    sha = subprocess.check_output(["git", "-C", td, "rev-parse", "HEAD"], text=True).strip()
     (cdir / ".auto-review-pending").write_text(f"pending {sha}\n")
 
     ss = run_hook("session-start.sh", {"cwd": td})
-    assert "ACTIVE PIPELINE" in ss["injectSteps"][0]["systemMessage"]["systemMessage"]
+    msg = ss["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "ACTIVE TRACKED HANDOFF" in msg and "docs/demo/EXECUTION.md" in msg
+    assert "AUTO-REVIEW PENDING" in msg
+
     st = run_hook("stop-review-guard.sh", {"cwd": td, "continuationActive": False})
     assert st.get("decision") == "continue"
     assert run_hook("stop-review-guard.sh", {"cwd": td, "continuationActive": True}) == {}
 PY
 
-# 4. Simulate drift -> --check must fail
+# 4. Unmanaged existing file collision must be preserved and fail unless --adopt is passed
+CONFLICT_DIR="$TMP/codex-conflict"
+mkdir -p "$CONFLICT_DIR/skill-router"
+printf 'custom user skill\n' > "$CONFLICT_DIR/skill-router/SKILL.md"
+if python3 "$ROOT/tools/sync-agents.py" --targets codex --codex-skills-dir "$CONFLICT_DIR" --codex-rules-dir "$TMP/codex-conflict-rules" --shared-skills-dir "$SHARED_SKILLS" >/dev/null 2>&1; then
+  echo "FAIL: sync should refuse to overwrite unmanaged existing skill without --adopt" >&2
+  exit 1
+fi
+[[ "$(cat "$CONFLICT_DIR/skill-router/SKILL.md")" == "custom user skill" ]]
+
+# 5. Simulate drift -> --check must fail
 printf '# drifted\n' >> "$AG_DIR/rules/dev-pipeline.md"
 if python3 "$ROOT/tools/sync-agents.py" --check --targets antigravity --antigravity-dir "$AG_DIR" --shared-skills-dir "$SHARED_SKILLS" >/dev/null 2>&1; then
   echo "FAIL: --check should have detected drift" >&2
