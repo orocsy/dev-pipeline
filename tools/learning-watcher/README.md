@@ -1,6 +1,6 @@
 # Learning watcher
 
-Turns everyday Claude Code work into reusable practice without waiting for a task to "end".
+Turns everyday coding-agent work (Claude Code, Codex, and Antigravity) into reusable practice without waiting for a task to "end".
 Every 15 minutes it reads what changed in your session transcripts and writes a short,
 redacted journal entry: which skills and commands ran, what went wrong (tool errors and
 retry loops, reverts, review findings, your corrections, interruptions), and what went
@@ -27,7 +27,10 @@ branches, so nothing waiting for review is lost.
 ## How it runs
 
 ```
-~/.claude/projects/*/*.jsonl ──(every 15 min, launchd, 0 tokens)──► capture.py
+~/.claude/projects/*/*.jsonl              (claude)
+~/.codex/sessions/*/*/*/*.jsonl           (codex)
+~/.gemini/antigravity/brain/*/…/transcript.jsonl (antigravity)
+                ──(every 15 min, launchd, 0 tokens)──► capture.py
         byte cursor per file · redact · one entry per work burst
                      │
                      ▼

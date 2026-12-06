@@ -68,6 +68,8 @@ CLAUDE.md        — plugin-level instructions auto-loaded by Claude Code
 - `/dev-pipeline:update` — enhance existing feature (lighter than full pipeline)
 - `/dev-pipeline:refactor` — propose-only refactor (never silently rewrites)
 - `/dev-pipeline:perf` / `:health` — performance + system-health audits
+- `/dev-pipeline:seo` — technical SEO and search platform audit
+- [Workflow routes](docs/WORKFLOW_ROUTES.md) and [delivery evidence](docs/DELIVERY_EVIDENCE.md)
 - `/dev-pipeline:learn` / `:sync` — capture learnings + refresh living docs
 - `/dev-pipeline:init` / `:detect` / `:deploy` — project bootstrap helpers
 
@@ -83,6 +85,17 @@ CLAUDE.md        — plugin-level instructions auto-loaded by Claude Code
 | `review-analyzer` | Review parser | sonnet | Read + gh CLI |
 | `design-checker` | Design gatekeeper | haiku | Read-only |
 | `skill-scout` | Tooling specialist | haiku | Read + ls |
+
+## Multi-agent sync & learning watcher
+
+`dev-pipeline` is the single source of truth across coding agents:
+
+- **Sync to Claude Code, Antigravity, and Codex in one command**:
+  ```bash
+  python3 tools/sync-agents.py --targets claude,antigravity,codex
+  ```
+  Generates/updates Antigravity's native plugin (`rules/`, 11 `agents/`, `skills/`, `dp-*` commands, `references/`, and Antigravity-native `hooks.json` + scripts) and Codex's managed `dp-*` skills + `AGENTS.dev-pipeline.md`, while tracking managed files via `.dev-pipeline-sync-manifest.json` so unrelated user skills are never touched.
+- **Multi-agent learning watcher** (`tools/learning-watcher/`): captures incremental session bursts every 15 minutes across Claude Code (`~/.claude/projects`), Codex (`~/.codex/sessions`), and Antigravity (`~/.gemini/antigravity/brain`) into one redacted journal, then consolidates learnings daily onto `learning/inbox`.
 
 ## Reuses existing plugins / skills
 

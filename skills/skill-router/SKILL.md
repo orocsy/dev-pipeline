@@ -46,6 +46,7 @@ Selection:
 | `enhancement` (ENHANCEMENT) | /dev-pipeline:update (Scope-Lock if the scope is undecided) → /dev-pipeline:validate → /dev-pipeline:review → /dev-pipeline:deliver | HLD/LLD diagrams, cloud-design-patterns audit, separate G1-G3 (one Scope-Lock instead) | touches schema, auth, payments, env vars or URL topology -> feature; needs a new screen or flow -> ui-design-round first, then feature | Change validated, reviewed and delivered; affected UI checked on every platform it ships to (iOS: largest accessibility text size, VoiceOver, Reduce Motion, in the simulator). |
 | `refactor` (REFACTOR_PROPOSAL) | /dev-pipeline:refactor (propose-only, Rule 9) → accepted items run as `enhancement` or `feature` | silent rewrites | — | Proposal written; the user accepted or declined by ID. |
 | `perf` (PERFORMANCE) | /dev-pipeline:perf → fixes run as `enhancement` | spec unless a budget must be decided | — | Before/after numbers recorded. |
+| `seo` (TECHNICAL_SEO) | /dev-pipeline:seo → fixes run as `enhancement` | spec unless URL topology or site architecture changes | changes URL topology or redirects -> feature | Exact URLs, live repairs, and search platform states recorded separately (docs/DELIVERY_EVIDENCE.md). |
 | `deliver` (DELIVERY) | /dev-pipeline:deliver | everything before delivery | — | Merged and verified on production URLs. |
 | `feature` (NEW_FEATURE) | /dev-pipeline:pipeline (phases 0-12, gates G1-G4) | nothing | — | PR merged, production verified (Rules 17, 20), traceability (8.6) green; iOS surfaces pass engineering-craft checklists/ios-swiftui-surface.md. |
 
@@ -72,6 +73,14 @@ Before design or code, decide WHETHER the request needs a Socratic intent-clarif
 | Purely technical fault (TypeError, crash, build break) / `/dev-pipeline:hotfix` | SKIP — straight to the fix | — |
 
 Record the decision in the event log like any other routing call (see Output Contract below).
+
+## Website quality routes
+
+- For Search Console, indexing, sitemap, or canonical questions, route through [seo](../../commands/seo.md) (`seo` recipe) and load engineering-craft's `technical-seo-audit` skill there.
+- For a slow page, slow API, Core Web Vitals, or a performance regression, route through [perf](../../commands/perf.md) (`perf` recipe) and load engineering-craft's `web-performance-audit` skill there. Add stack-specific guidance if the evidence points to that layer.
+- For a new or changed public website, run the relevant checks once a representative page runs and recheck affected public routes after authorized delivery. For a read-only audit, record findings and stop at the requested boundary.
+
+Use [Workflow routes](../../docs/WORKFLOW_ROUTES.md) for full builds, repairs, refactors, and iterations, and [Delivery evidence](../../docs/DELIVERY_EVIDENCE.md) for the final reader check.
 
 ## Design Phase Routing
 

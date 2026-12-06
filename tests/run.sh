@@ -14,6 +14,7 @@ bash -n \
   "$ROOT/tests/session-start-tracked-handoff.test.sh" \
   "$ROOT/tests/recipes.test.sh" \
   "$ROOT/tests/learning-watcher.test.sh" \
+  "$ROOT/tests/sync-agents.test.sh" \
   "$ROOT/tools/learning-watcher/install.sh" \
   "$ROOT/tools/learning-watcher/uninstall.sh" \
   "$ROOT/tools/learning-watcher/consolidate.sh" \
@@ -25,5 +26,6 @@ bash -n \
 "$ROOT/tests/resolve-traceability-specs.test.sh"
 "$ROOT/tests/recipes.test.sh"
 "$ROOT/tests/learning-watcher.test.sh"
+"$ROOT/tests/sync-agents.test.sh"
 
 echo "PASS: all dev-pipeline shell tests"

@@ -1,11 +1,12 @@
 ---
-description: Performance audit — static bundle analysis, runtime profiling, Lighthouse, React render tracing. Identifies bottlenecks and optionally fixes them via pipeline.
+description: Diagnose web or backend performance from real measurements (static bundle analysis, runtime profiling, Lighthouse, traces) and verify matched before/after results.
 ---
 
 # Development Pipeline: Performance Audit
 
-You are auditing performance. Find bottlenecks first, then fix — never the reverse.
-All steps are pre-approved. Run to completion.
+You are auditing performance. Begin with the live symptom and trace, then run profiling, bundle, or code analysis when it addresses that symptom — find bottlenecks first, then fix, never the reverse.
+Use the project's actual measurement and deployment entries. Apply the chosen repair via the appropriate [workflow route](../docs/WORKFLOW_ROUTES.md) if within scope. Preserve the baseline, individual results, failed samples, release identity, and concrete remaining work using the [delivery evidence](../docs/DELIVERY_EVIDENCE.md) record.
+All read-only diagnostic steps below are pre-approved. Run to completion.
 
 ---
 

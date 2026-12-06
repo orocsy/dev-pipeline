@@ -21,6 +21,7 @@
     "enhancement",
     "refactor",
     "perf",
+    "seo",
     "test-only",
     "review-only",
     "deliver",
@@ -387,6 +388,27 @@
       "done_when": "Before/after numbers recorded.",
       "infer_from": [
         "dev-pipeline:perf"
+      ],
+      "learned": []
+    },
+    {
+      "id": "seo",
+      "title": "Technical SEO",
+      "legacy_type": "TECHNICAL_SEO",
+      "when": "Technical SEO, Search Console, indexing, crawlability, sitemap or canonical audit.",
+      "flow": [
+        "/dev-pipeline:seo",
+        "fixes run as `enhancement`"
+      ],
+      "short": "`/seo` → fixes as `enhancement`",
+      "skips": "spec unless URL topology or site architecture changes",
+      "escalate": [
+        "changes URL topology or redirects -> feature"
+      ],
+      "done_when": "Exact URLs, live repairs, and search platform states recorded separately (docs/DELIVERY_EVIDENCE.md).",
+      "infer_from": [
+        "dev-pipeline:seo",
+        "technical-seo-audit"
       ],
       "learned": []
     },
