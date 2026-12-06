@@ -293,6 +293,13 @@ If contract drift is detected, the verify-contract command will report it. Fix b
 
 ## PHASE 8: Final Validation
 
+For a new public website, or a change to its search or speed behavior, consult the
+[website audit route](../docs/WORKFLOW_ROUTES.md) when the relevant pages first
+run. Use [seo](seo.md) for discovery/indexing and [perf](perf.md) for measured
+loads; keep one baseline per affected journey. Reuse existing project checks.
+During delivery, repeat affected live checks and document any result that still
+depends on post-launch platform data.
+
 Invoke `@verification-before-completion` — fresh evidence before claiming done.
 
 Launch the **validator** agent for the FULL project:
@@ -365,13 +372,16 @@ After all fixes:
 
 ## PHASE 12: Summary & Learning
 
+Use the [delivery evidence](../docs/DELIVERY_EVIDENCE.md) record for the final briefing.
+Keep local checks, release runs, live verification, and external platform outcomes distinct.
+
 Present final summary:
 - What was built (features, components, files)
 - Key architecture decisions made
-- Test coverage (scenarios covered)
+- Test coverage (scenarios covered) and source/live receipts
 - Files modified (full list)
 - Link to the PR
-- Any follow-up items or known limitations
+- Any remaining work, external waits, or known limitations
 
 Mark all todos complete.
 Update `task_plan.md` with all phases marked complete.

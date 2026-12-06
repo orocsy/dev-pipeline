@@ -50,6 +50,7 @@ CLAUDE="$(command -v claude || echo "$HOME/.local/bin/claude")"
 if [[ ! -f "$LW_HOME/config.env" ]]; then
   cat > "$LW_HOME/config.env" <<EOF
 # learning watcher settings (sourced by consolidate.sh; capture reads LW_* from launchd env)
+LW_SOURCES=claude,codex,antigravity   # transcript sources to capture
 LW_BUDGET_USD=0.75        # hard cap per consolidation run (claude -p --max-budget-usd)
 LW_MAX_TURNS=40           # hard cap on agent turns per run
 LW_MODEL=sonnet           # model for consolidation

@@ -26,6 +26,7 @@ Take the FIRST recipe below whose *When* fits, announce it in one line — `Reci
 | `enhancement` | Improve an existing feature inside one module with no schema/auth/payment/env/URL surface. | `/update` → `/validate` → `/review` → `/deliver` |
 | `refactor` | Clean up, restructure or simplify working code. | `/refactor` (propose-only) |
 | `perf` | Something is slow, heavy or janky. | `/perf` → fixes as `enhancement` |
+| `seo` | Technical SEO, Search Console, indexing, crawlability, sitemap or canonical audit. | `/seo` → fixes as `enhancement` |
 | `deliver` | Ship it: commit, push, open or merge a PR, deploy. | `/deliver` |
 | `feature` | New capability, screen, endpoint or flow; or anything touching schema, auth, payments, env vars or URL topology; or a complex/intermittent bug. | `/pipeline` (phases 0-12, G1-G4) |
 <!-- recipes:compact:end -->

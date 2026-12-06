@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
 """learning-watcher capture -- incremental transcript -> journal, zero LLM tokens.
 
-Reads NEW lines of every Claude Code transcript (~/.claude/projects/*/*.jsonl)
-since a stored byte cursor, extracts what happened, redacts it, and appends one
+Reads NEW lines of coding-agent transcripts across supported sources:
+  * Claude Code:  ~/.claude/projects/*/*.jsonl              (LW_PROJECTS_DIR)
+  * Codex:        ~/.codex/sessions/*/*/*/*.jsonl           (LW_CODEX_SESSIONS_DIR)
+  * Antigravity:  ~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl
+                  (LW_ANTIGRAVITY_BRAIN_DIR)
+
+Extracts what happened since a stored byte cursor, redacts it, and appends one
 entry per session burst to a central journal under ~/.claude/learning/.
 
 * Incremental: a per-file byte cursor (plus inode) in state/cursors.json.
-* Idempotent: entry IDs are W-<session8>-<start offset>; IDs already present
+* Idempotent: entry IDs are W-<session8>-<start offset> (Claude) or
+  W-<source>-<session8>-<start offset> (other agents); IDs already present
   in events/*.jsonl are never written twice, so a crash between writing the
   journal and saving the cursor cannot duplicate entries.
 * Bounded: at most --max-bytes of transcript are read per run; a file whose
@@ -22,6 +28,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import glob
+import hashlib
 import json
 import os
 import re
@@ -37,8 +44,18 @@ import redact  # noqa: E402
 HOME = os.path.expanduser("~")
 LW_HOME = os.environ.get("LW_HOME", os.path.join(HOME, ".claude", "learning"))
 PROJECTS_DIR = os.environ.get("LW_PROJECTS_DIR", os.path.join(HOME, ".claude", "projects"))
+CODEX_SESSIONS_DIR = os.environ.get("LW_CODEX_SESSIONS_DIR", os.path.join(HOME, ".codex", "sessions"))
+ANTIGRAVITY_BRAIN_DIR = os.environ.get(
+    "LW_ANTIGRAVITY_BRAIN_DIR", os.path.join(HOME, ".gemini", "antigravity", "brain")
+)
+VALID_SOURCES = ("claude", "codex", "antigravity")
 
 KEEP_TYPES = {b"user", b"assistant", b"system", b"attachment", b"custom-title"}
+CODEX_KEEP_TYPES = {b"session_meta", b"turn_context", b"response_item"}
+AG_KEEP_TYPES = {b"USER_INPUT", b"PLANNER_RESPONSE", b"GENERIC"}
+AG_USER_TAGS = re.compile(r"</?USER_REQUEST>", re.IGNORECASE)
+SKILL_PATH_RX = re.compile(r"/skills/([^/]+)/SKILL\.md$")
+EXIT_CODE_NONZERO_RX = re.compile(r"(?:Command exited with code|Exit code|Process exited with code)\s+([1-9]\d*)", re.IGNORECASE)
 
 # --------------------------------------------------------------------------
 # Signal patterns
@@ -205,6 +222,126 @@ def commit_subject(cmd: str) -> str:
     return "(message from editor or file)"
 
 
+def decode_codex_output(out) -> tuple[str, bool, bool]:
+    """Extract unescaped text, error status, and whether a command is still running."""
+    parts: list[str] = []
+    is_err = False
+    is_running = False
+
+    def inspect_text(s: str) -> None:
+        nonlocal is_err, is_running
+        parts.append(s)
+        st = s.strip()
+        if st.startswith("{") and st.endswith("}"):
+            try:
+                obj = json.loads(st)
+                if isinstance(obj, dict):
+                    if obj.get("exit_code") not in (None, 0):
+                        is_err = True
+                    elif obj.get("session_id") is not None and obj.get("exit_code") is None:
+                        is_running = True
+            except ValueError:
+                pass
+
+    if isinstance(out, str):
+        inspect_text(out)
+    elif isinstance(out, dict):
+        if out.get("exit_code") not in (None, 0):
+            is_err = True
+        elif out.get("session_id") is not None and out.get("exit_code") is None:
+            is_running = True
+        if isinstance(out.get("output"), str):
+            inspect_text(out["output"])
+        elif isinstance(out.get("text"), str):
+            inspect_text(out["text"])
+        else:
+            parts.append(json.dumps(out, ensure_ascii=False))
+    elif isinstance(out, list):
+        for item in out:
+            if isinstance(item, dict):
+                if item.get("exit_code") not in (None, 0):
+                    is_err = True
+                if isinstance(item.get("text"), str):
+                    inspect_text(item["text"])
+                elif isinstance(item.get("content"), str):
+                    inspect_text(item["content"])
+                else:
+                    parts.append(json.dumps(item, ensure_ascii=False))
+            elif isinstance(item, str):
+                inspect_text(item)
+    elif out is not None:
+        parts.append(str(out))
+
+    text = "\n".join(parts)
+    if not is_err:
+        if EXIT_CODE_NONZERO_RX.search(text) or re.search(r'"exit_code"\s*:\s*[1-9]\d*', text):
+            is_err = True
+        elif re.search(r"Process running with session ID\s+\d+", text, re.IGNORECASE):
+            is_running = True
+    return text, is_err, is_running
+
+
+def project_of_cwd(cwd: str) -> str:
+    """Derive a lowercase project slug from a filesystem path."""
+    if not cwd:
+        return "misc"
+    norm = os.path.normpath(cwd)
+    if norm in (HOME, "/", "/tmp", "/private/tmp"):
+        return "misc"
+    if any(tok in norm for tok in ("scratch-workspaces", "/.gemini/", "/.codex/", "/.claude/", "/.agents/", "/plugins/", "/skills/")):
+        return "misc"
+    m = re.search(r"/(?:projects|src)/([^/]+)", norm, re.IGNORECASE)
+    if m:
+        return m.group(1).strip("-").lower() or "misc"
+    # If path looks like a file (has an extension), inspect its parent directory instead
+    base = os.path.basename(norm)
+    if "." in base and not base.startswith("."):
+        norm = os.path.dirname(norm)
+        base = os.path.basename(norm)
+    base = base.strip("-")
+    return base.lower() if base and not base.startswith(".") else "misc"
+
+
+def load_config_env(lw_home: str) -> dict[str, str]:
+    """Read key=value entries from $LW_HOME/config.env (without overriding os.environ)."""
+    out: dict[str, str] = {}
+    path = os.path.join(lw_home, "config.env")
+    if not os.path.isfile(path):
+        return out
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for raw in fh:
+                line = raw.split("#", 1)[0].strip()
+                if not line or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip().strip("\"'")
+                if k:
+                    out[k] = v
+    except OSError:
+        pass
+    return out
+
+
+def resolve_sources(cli_sources: str | None) -> list[str]:
+    cfg_env = load_config_env(LW_HOME)
+    raw = cli_sources if cli_sources is not None else os.environ.get("LW_SOURCES", cfg_env.get("LW_SOURCES"))
+    if raw is not None and raw.strip():
+        out = []
+        for s in raw.split(","):
+            s = s.strip().lower()
+            if s in VALID_SOURCES and s not in out:
+                out.append(s)
+        return out
+    # Preserve legacy single-source invocations (e.g. unit tests overriding only LW_PROJECTS_DIR)
+    if ("LW_PROJECTS_DIR" in os.environ
+            and "LW_CODEX_SESSIONS_DIR" not in os.environ
+            and "LW_ANTIGRAVITY_BRAIN_DIR" not in os.environ):
+        return ["claude"]
+    return list(VALID_SOURCES)
+
+
 def stack_from_path(path: str, stack: Counter) -> None:
     _, ext = os.path.splitext(path)
     if ext in EXT_STACK:
@@ -218,12 +355,21 @@ def stack_from_path(path: str, stack: Counter) -> None:
 # Per-burst accumulator
 # --------------------------------------------------------------------------
 class Burst:
-    def __init__(self, path: str, start_offset: int, cfg: dict, cutoff: str = ""):
+    def __init__(self, path: str, start_offset: int, cfg: dict, cutoff: str = "", source: str = "claude"):
         self.cfg = cfg
         self.cutoff = cutoff
         self.path = path
-        self.session = os.path.splitext(os.path.basename(path))[0]
-        self.project = project_of(os.path.basename(os.path.dirname(path)))
+        self.source = source
+        if source == "antigravity":
+            # .../<brain>/<conv-id>/.system_generated/logs/transcript.jsonl
+            self.session = os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(path))))
+            self.project = "misc"
+        elif source == "codex":
+            self.session = os.path.splitext(os.path.basename(path))[0]
+            self.project = "misc"
+        else:
+            self.session = os.path.splitext(os.path.basename(path))[0]
+            self.project = project_of(os.path.basename(os.path.dirname(path)))
         self.start_offset = start_offset
         self.branch = ""
         self.first_ts = ""
@@ -238,6 +384,8 @@ class Burst:
         self.skills: Counter = Counter()
         self.agents: Counter = Counter()
         self.pending: dict[str, tuple] = {}
+        self._ag_pending_ids: list[str] = []
+        self._ag_seq = 0
         self.errors_total = 0
         self.err_sigs: dict[str, list] = {}
         self.reverts: list[str] = []
@@ -382,7 +530,162 @@ class Burst:
             for m in SEVERITY.finditer(text):
                 self.review[m.group(1)] += 1
 
+    def _scan_assistant_text(self, txt: str) -> None:
+        for m in RECIPE_ANNOUNCE.finditer(txt):
+            self.recipes[m.group(1)] += 1
+        for m in LEGACY_CLASS.finditer(txt):
+            self.legacy_types[m.group(1)] += 1
+
+    def _maybe_set_project_from_path(self, fp: str) -> None:
+        if self.project == "misc" and fp:
+            cand = project_of_cwd(fp)
+            if cand != "misc":
+                self.project = cand
+
+    def _record_codex(self, r: dict) -> None:
+        ts = r.get("timestamp") or ""
+        if self.cutoff and ts and ts < self.cutoff:
+            return
+        if ts:
+            self.first_ts = self.first_ts or ts
+            self.last_ts = ts
+        t = r.get("type")
+        p = r.get("payload") or {}
+        if not isinstance(p, dict):
+            return
+        if t in ("session_meta", "turn_context"):
+            sid = p.get("session_id") or (p.get("id") if t == "session_meta" else None)
+            if sid:
+                self.session = str(sid)
+            if p.get("cwd"):
+                self._maybe_set_project_from_path(str(p["cwd"]))
+            if p.get("git_branch"):
+                self.branch = str(p["git_branch"])
+            return
+        if t != "response_item":
+            return
+        pt = p.get("type")
+        if pt == "message":
+            role = p.get("role")
+            parts = []
+            for it in p.get("content") or []:
+                if isinstance(it, dict) and isinstance(it.get("text"), str):
+                    parts.append(it["text"])
+                elif isinstance(it, str):
+                    parts.append(it)
+            txt = "\n".join(parts).strip()
+            if not txt:
+                return
+            if role == "user":
+                self.human(txt)
+            elif role == "assistant":
+                self._scan_assistant_text(txt)
+        elif pt in ("function_call", "custom_tool_call"):
+            raw_name = str(p.get("name") or "?")
+            call_id = str(p.get("call_id") or p.get("id") or "")
+            raw_args = p.get("arguments") if pt == "function_call" else p.get("input")
+            inp = {}
+            if isinstance(raw_args, dict):
+                inp = raw_args
+            elif isinstance(raw_args, str):
+                try:
+                    parsed = json.loads(raw_args)
+                    inp = parsed if isinstance(parsed, dict) else {"command": raw_args}
+                except ValueError:
+                    inp = {"command": raw_args}
+            # Map Codex tool calls onto Burst's canonical tool_use schema
+            if raw_name in ("exec", "shell", "exec_command", "shell_command"):
+                cmd = str(inp.get("cmd") or inp.get("command") or "")
+                self.tool_use({"id": call_id, "name": "Bash", "input": {"command": cmd}})
+            elif raw_name in ("apply_patch", "edit_file", "write_file"):
+                fp = str(inp.get("file_path") or inp.get("path") or "")
+                if not fp and raw_name == "apply_patch":
+                    m = re.search(r"\*\*\* (?:Update|Add|Delete) File:\s*(\S+)", str(raw_args or ""))
+                    if m:
+                        fp = m.group(1)
+                self._maybe_set_project_from_path(fp)
+                self.tool_use({"id": call_id, "name": "Edit", "input": {"file_path": fp}})
+            elif raw_name in ("spawn_agent", "subagent"):
+                self.tool_use({"id": call_id, "name": "Agent",
+                               "input": {"subagent_type": inp.get("agent_type") or inp.get("role") or "subagent",
+                                         "description": inp.get("prompt") or ""}})
+            else:
+                self.tool_use({"id": call_id, "name": raw_name, "input": inp})
+        elif pt in ("function_call_output", "custom_tool_call_output"):
+            call_id = str(p.get("call_id") or "")
+            text, is_err, is_running = decode_codex_output(p.get("output"))
+            if is_running and not is_err:
+                # Command yielded while still running; do not record as completed/green yet
+                self.pending.pop(call_id, None)
+                return
+            self.tool_result({"tool_use_id": call_id, "content": text, "is_error": is_err})
+
+    def _record_antigravity(self, r: dict) -> None:
+        ts = r.get("created_at") or r.get("timestamp") or ""
+        if self.cutoff and ts and ts < self.cutoff:
+            return
+        if ts:
+            self.first_ts = self.first_ts or ts
+            self.last_ts = ts
+        t = r.get("type")
+        if t == "USER_INPUT":
+            txt = AG_USER_TAGS.sub("", str(r.get("content") or "")).strip()
+            if txt:
+                self.human(txt)
+        elif t == "PLANNER_RESPONSE":
+            txt = str(r.get("content") or "")
+            if txt:
+                self._scan_assistant_text(txt)
+            for tc in r.get("tool_calls") or []:
+                if not isinstance(tc, dict):
+                    continue
+                self._ag_seq += 1
+                tid = f"ag-{self._ag_seq}"
+                raw_name = str(tc.get("name") or "?")
+                args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+                if raw_name == "run_command":
+                    cmd = str(args.get("CommandLine") or "")
+                    self.tool_use({"id": tid, "name": "Bash", "input": {"command": cmd}})
+                    self._ag_pending_ids.append(tid)
+                elif raw_name in ("edit_file", "write_file"):
+                    fp = str(args.get("Path") or "")
+                    self._maybe_set_project_from_path(fp)
+                    self.tool_use({"id": tid, "name": "Edit" if raw_name == "edit_file" else "Write",
+                                   "input": {"file_path": fp}})
+                    self._ag_pending_ids.append(tid)
+                elif raw_name == "read_file":
+                    fp = str(args.get("Path") or "")
+                    m = SKILL_PATH_RX.search(fp)
+                    if m:
+                        self.skills[m.group(1)] += 1
+                    else:
+                        self._maybe_set_project_from_path(fp)
+                    self.tool_use({"id": tid, "name": "Read", "input": {"file_path": fp}})
+                    self._ag_pending_ids.append(tid)
+                elif raw_name == "invoke_subagent":
+                    sub = str(args.get("TypeName") or args.get("Role") or "subagent")
+                    self.tool_use({"id": tid, "name": "Agent",
+                                   "input": {"subagent_type": sub, "description": str(args.get("Role") or "")}})
+                    self._ag_pending_ids.append(tid)
+                else:
+                    self.tool_use({"id": tid, "name": raw_name, "input": args})
+                    self._ag_pending_ids.append(tid)
+        elif t == "GENERIC":
+            text = str(r.get("content") or "")
+            status = str(r.get("status") or "").upper()
+            tid = self._ag_pending_ids.pop(0) if self._ag_pending_ids else ""
+            is_err = (status in ("ERROR", "FAILED", "CANCELED")
+                      or bool(EXIT_CODE_NONZERO_RX.search(text)))
+            if tid:
+                self.tool_result({"tool_use_id": tid, "content": text, "is_error": is_err})
+
     def record(self, r: dict) -> None:
+        if self.source == "codex":
+            self._record_codex(r)
+            return
+        if self.source == "antigravity":
+            self._record_antigravity(r)
+            return
         ts = r.get("timestamp") or ""
         if self.cutoff and ts and ts < self.cutoff:
             return
@@ -424,11 +727,7 @@ class Burst:
                 if it.get("type") == "tool_use":
                     self.tool_use(it)
                 elif it.get("type") == "text":
-                    txt = it.get("text", "")
-                    for m in RECIPE_ANNOUNCE.finditer(txt):
-                        self.recipes[m.group(1)] += 1
-                    for m in LEGACY_CLASS.finditer(txt):
-                        self.legacy_types[m.group(1)] += 1
+                    self._scan_assistant_text(it.get("text", ""))
         elif t == "system" and r.get("subtype") == "compact_boundary":
             self.compactions += 1
         elif t == "custom-title" and r.get("customTitle"):
@@ -444,13 +743,19 @@ class Burst:
 
     @property
     def entry_id(self) -> str:
-        return f"W-{self.session[:8]}-{self.start_offset}"
+        if self.source == "claude":
+            return f"W-{self.session[:8]}-{self.start_offset}"
+        # Hash full session + path so rollout-* filenames never collide across sessions
+        key = f"{self.source}:{self.session}:{os.path.abspath(self.path)}"
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:10]
+        return f"W-{self.source}-{digest}-{self.start_offset}"
 
     def to_event(self, recipes_lib) -> dict:
         sigs = sorted(self.err_sigs.items(), key=lambda kv: -kv[1][0])
         inferred = recipes_lib.infer(self.skills, self.agents) if recipes_lib else None
         return {
             "id": self.entry_id,
+            "source": self.source,
             "session": self.session,
             "project": self.project,
             "branch": redact.redact(self.branch, 80),
@@ -496,7 +801,8 @@ def render_markdown(ev: dict) -> str:
     if end[:10] == start[:10]:
         end = end[11:]
     lane = f" · {ev['title']}" if ev.get("title") else ""
-    out = [f"## [{ev['id']}] {start}→{end} UTC · {ev['project']}{lane} · {ev['branch'] or '-'}"]
+    src = f" · agent={ev['source']}" if ev.get("source") and ev["source"] != "claude" else ""
+    out = [f"## [{ev['id']}] {start}→{end} UTC · {ev['project']}{lane} · {ev['branch'] or '-'}{src}"]
     out.append(f"- turns: {ev['human_turns']} human · {ev['tool_calls']} tool calls"
                + (f" · {ev['compactions']} compaction(s)" if ev["compactions"] else ""))
     rec = ", ".join(ev["recipe_announced"]) or "—"
@@ -559,9 +865,16 @@ class RecipesLib:
 
     def infer(self, skills: Counter, agents: Counter) -> str | None:
         used = {k.lower() for k in skills} | {f"agent:{k}".lower() for k in agents}
+        # Normalize Antigravity dp-<cmd> skill names to dev-pipeline:<cmd>
+        expanded = set(used)
+        for u in used:
+            if u.startswith("dp-"):
+                expanded.add("dev-pipeline:" + u[3:])
+            elif u.startswith("agent:") and ":" not in u[6:]:
+                expanded.add("agent:dev-pipeline:" + u[6:])
         for rid in self.order:
             for m in self.match.get(rid, []):
-                if any(u == m or u.endswith(":" + m) or u.startswith(m) for u in used):
+                if any(u == m or u.endswith(":" + m) or u.startswith(m) for u in expanded):
                     return rid
         return None
 
@@ -577,7 +890,7 @@ def find_recipes_file() -> str | None:
 # --------------------------------------------------------------------------
 # File reading
 # --------------------------------------------------------------------------
-TS_RX = re.compile(rb'"timestamp":\s*"([0-9T:.\-Z+]+)"')
+TS_RX = re.compile(rb'"(?:timestamp|created_at)":\s*"([0-9T:.\-Z+]+)"')
 
 
 def seek_to_time(path: str, size: int, cutoff_iso: str) -> int:
@@ -609,18 +922,25 @@ def seek_to_time(path: str, size: int, cutoff_iso: str) -> int:
     return lo
 
 
-def last_activity(path: str, size: int) -> float | None:
+def last_activity(path: str, size: int, source: str = "claude") -> float | None:
     """Epoch of the newest user/assistant record near the end of the file.
 
-    File mtime is useless as an idle signal: the desktop app keeps appending
-    metadata records (titles, latches, frame links) to sessions nobody is using.
-    Conversation records are the ones that start with {"parentUuid".
+    File mtime is useless as an idle signal: desktop apps keep appending
+    metadata records to sessions nobody is using.
     """
     with open(path, "rb") as fh:
         fh.seek(max(0, size - 512 * 1024))
         tail = fh.read()
     for raw in reversed(tail.split(b"\n")):
-        if raw.startswith(b'{"parentUuid"'):
+        if source == "claude":
+            matched = raw.startswith(b'{"parentUuid"')
+        elif source == "codex":
+            matched = b'"response_item"' in raw[:120]
+        elif source == "antigravity":
+            matched = b'"USER_INPUT"' in raw[:200] or b'"PLANNER_RESPONSE"' in raw[:200]
+        else:
+            matched = bool(raw)
+        if matched:
             m = TS_RX.search(raw[:4096]) or TS_RX.search(raw[-4096:])
             if m:
                 try:
@@ -630,18 +950,43 @@ def last_activity(path: str, size: int) -> float | None:
     return None
 
 
-def iter_records(chunk: bytes):
+def iter_records(chunk: bytes, source: str = "claude"):
     for line in chunk.split(b"\n"):
         if not line:
             continue
-        if line.startswith(b'{"type":"'):
-            end = line.find(b'"', 9)
-            if line[9:end] not in KEEP_TYPES:
+        if source == "claude":
+            if line.startswith(b'{"type":"'):
+                end = line.find(b'"', 9)
+                if line[9:end] not in KEEP_TYPES:
+                    continue
+        elif source == "codex":
+            if not any(b'"' + k + b'"' in line[:120] for k in CODEX_KEEP_TYPES):
+                continue
+        elif source == "antigravity":
+            if not any(b'"' + k + b'"' in line[:200] for k in AG_KEEP_TYPES):
                 continue
         try:
             yield json.loads(line)
         except (ValueError, UnicodeDecodeError):
             continue
+
+
+def discover_files(sources: list[str], include_subagents: bool) -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    if "claude" in sources and os.path.isdir(PROJECTS_DIR):
+        for p in glob.glob(os.path.join(PROJECTS_DIR, "*", "*.jsonl")):
+            found.append(("claude", p))
+        if include_subagents:
+            for p in glob.glob(os.path.join(PROJECTS_DIR, "*", "*", "subagents", "*.jsonl")):
+                found.append(("claude", p))
+    if "codex" in sources and os.path.isdir(CODEX_SESSIONS_DIR):
+        for p in glob.glob(os.path.join(CODEX_SESSIONS_DIR, "**", "*.jsonl"), recursive=True):
+            found.append(("codex", p))
+    if "antigravity" in sources and os.path.isdir(ANTIGRAVITY_BRAIN_DIR):
+        for p in glob.glob(os.path.join(ANTIGRAVITY_BRAIN_DIR, "*", ".system_generated", "logs", "transcript.jsonl")):
+            found.append(("antigravity", p))
+    found.sort(key=lambda sp: os.path.getmtime(sp[1]))
+    return found
 
 
 # --------------------------------------------------------------------------
@@ -691,6 +1036,8 @@ def main(argv=None) -> int:
     ap.add_argument("--max-defer-hours", type=float, default=float(os.environ.get("LW_MAX_DEFER_HOURS", 2)),
                     help="capture a never-idle session at least this often")
     ap.add_argument("--include-subagents", action="store_true")
+    ap.add_argument("--sources", default=None,
+                    help="comma-separated transcript sources: claude,codex,antigravity")
     ap.add_argument("--dry-run", action="store_true", help="print entries, write nothing")
     a = ap.parse_args(argv)
 
@@ -710,11 +1057,8 @@ def main(argv=None) -> int:
     cursors = load_json(cursors_path, {})
     rpath = find_recipes_file()
     recipes_lib = RecipesLib(rpath) if rpath else None
-    pattern = os.path.join(PROJECTS_DIR, "*", "*.jsonl")
-    files = glob.glob(pattern)
-    if a.include_subagents:
-        files += glob.glob(os.path.join(PROJECTS_DIR, "*", "*", "subagents", "*.jsonl"))
-    files.sort(key=lambda p: os.path.getmtime(p))
+    sources = resolve_sources(a.sources)
+    files = discover_files(sources, a.include_subagents)
     now = time.time()
     cutoff_iso = datetime.fromtimestamp(now - a.backfill_hours * 3600, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
     budget = a.max_bytes
@@ -724,10 +1068,10 @@ def main(argv=None) -> int:
     deferred = 0
 
     own_slug = re.sub(r"[/.]", "-", LW_HOME)
-    for path in files:
+    for source, path in files:
         if budget <= 0:
             break
-        if os.path.basename(os.path.dirname(path)) == own_slug:
+        if source == "claude" and os.path.basename(os.path.dirname(path)) == own_slug:
             continue  # the watcher's own consolidation runs
         try:
             st = os.stat(path)
@@ -747,7 +1091,7 @@ def main(argv=None) -> int:
         pending = st.st_size - offset
         if pending <= 0:
             continue
-        active_at = last_activity(path, st.st_size) if now - st.st_mtime < a.idle_minutes * 60 else None
+        active_at = last_activity(path, st.st_size, source=source) if now - st.st_mtime < a.idle_minutes * 60 else None
         idle = active_at is None or now - active_at >= a.idle_minutes * 60
         since = (cur or {}).get("deferred_since", now)
         if not idle and pending < a.flush_bytes and now - since < a.max_defer_hours * 3600:
@@ -769,14 +1113,28 @@ def main(argv=None) -> int:
         chunk = data[: end + 1]
         budget -= len(chunk)
         read_total += len(chunk)
-        b = Burst(path, offset, cfg, cutoff=cutoff)
-        for rec in iter_records(chunk):
-            if rec.get("isSidechain") and not a.include_subagents:
+        b = Burst(path, offset, cfg, cutoff=cutoff, source=source)
+        if source != "claude" and cur:
+            if cur.get("session"):
+                b.session = cur["session"]
+            if cur.get("project") and cur["project"] != "misc":
+                b.project = cur["project"]
+            if cur.get("branch"):
+                b.branch = cur["branch"]
+        for rec in iter_records(chunk, source=source):
+            if source == "claude" and rec.get("isSidechain") and not a.include_subagents:
                 continue
             b.record(rec)
         if b.significant():
             bursts.append(b)
-        new_cursors[path] = {"ino": st.st_ino, "offset": offset + len(chunk)}
+        entry_cur = {"ino": st.st_ino, "offset": offset + len(chunk)}
+        if source != "claude":
+            entry_cur["session"] = b.session
+            if b.project != "misc":
+                entry_cur["project"] = b.project
+            if b.branch:
+                entry_cur["branch"] = b.branch
+        new_cursors[path] = entry_cur
 
     # prune cursors of deleted files
     new_cursors = {p: c for p, c in new_cursors.items() if os.path.exists(p)}
