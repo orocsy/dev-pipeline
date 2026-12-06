@@ -122,7 +122,8 @@ def normalize_skill_md(text: str, folder_name: str) -> str:
     return f"---\nname: {folder_name}\ndescription: {yaml_quote(desc)}\n---\n\n{body.lstrip()}"
 
 
-def convert_command_skill(cmd_text: str, skill_name: str, source_rel: str, target: str) -> str:
+def convert_command_skill(cmd_text: str, skill_name: str, source_rel: str, target: str,
+                          rules_dir: pathlib.Path | None = None) -> str:
     fm, body = parse_frontmatter(cmd_text)
     desc = extract_yaml_scalar(fm, "description") if fm else None
     if not desc:
@@ -137,17 +138,27 @@ def convert_command_skill(cmd_text: str, skill_name: str, source_rel: str, targe
             "where Claude Code tool names appear."
         )
         craft_runner = "${PLUGIN_ROOT:-$HOME/.gemini/config/plugins/dev-pipeline}/tools/run-craft-gates.sh"
+        docs_prefix = "../../references/docs"
+        sibling_prefix = ".."
     else:
         note = (
             f"> Synced from `dev-pipeline/{source_rel}` by `tools/sync-agents.py`. "
             "Use Codex native tools where Claude Code tool names appear."
         )
-        craft_runner = "$HOME/.codex/dev-pipeline/tools/run-craft-gates.sh"
+        resolved_rules = str(rules_dir) if rules_dir else "$HOME/.codex/dev-pipeline"
+        craft_runner = f"{resolved_rules}/tools/run-craft-gates.sh"
+        docs_prefix = f"{resolved_rules}/docs"
+        sibling_prefix = ".."
     if "run-craft-gates.sh" in body:
         body = body.replace(
             '  "${CLAUDE_PLUGIN_ROOT:-}/tools/run-craft-gates.sh" \\',
             f'  "{craft_runner}" \\\n  "${{CLAUDE_PLUGIN_ROOT:-}}/tools/run-craft-gates.sh" \\',
         )
+    # Rewrite relocated relative doc & sibling command links
+    body = body.replace("(../docs/WORKFLOW_ROUTES.md)", f"({docs_prefix}/WORKFLOW_ROUTES.md)")
+    body = body.replace("(../docs/DELIVERY_EVIDENCE.md)", f"({docs_prefix}/DELIVERY_EVIDENCE.md)")
+    body = body.replace("(perf.md)", f"({sibling_prefix}/dp-perf/SKILL.md)")
+    body = body.replace("(seo.md)", f"({sibling_prefix}/dp-seo/SKILL.md)")
     return f"---\nname: {skill_name}\ndescription: {yaml_quote(desc)}\n---\n\n{note}\n\n{body.lstrip()}"
 
 
@@ -201,14 +212,18 @@ fi
 
 MSGS=()
 
-# 1. Tracked execution handoff takes precedence over local pointer
+# 1. Tracked execution handoff takes precedence over local pointer (fail-closed on ambiguity)
 TRACKED_DOC=""
+RESOLVE_RC=1
 if [[ -n "$TOOLS_DIR" && -x "$TOOLS_DIR/resolve-feature-doc.sh" ]]; then
-  TRACKED_DOC="$(cd "$CWD" && bash "$TOOLS_DIR/resolve-feature-doc.sh" execution 2>/dev/null || true)"
+  TRACKED_DOC="$(cd "$CWD" && bash "$TOOLS_DIR/resolve-feature-doc.sh" execution 2>/dev/null)"
+  RESOLVE_RC=$?
 fi
 
-if [[ -n "$TRACKED_DOC" ]]; then
+if [[ "$RESOLVE_RC" == "0" && -n "$TRACKED_DOC" ]]; then
   MSGS+=("[dev-pipeline] ACTIVE TRACKED HANDOFF: ${TRACKED_DOC} — read this tracked document first and resume from it (Rule 5).")
+elif [[ "$RESOLVE_RC" != "1" ]]; then
+  MSGS+=("[dev-pipeline] AMBIGUOUS TRACKED HANDOFF (resolve-feature-doc exit ${RESOLVE_RC}) — multiple execution docs claim the current branch; resolve ambiguity before resuming (do not trust .claude/pipeline-state.json).")
 elif [[ -f "$CWD/.claude/pipeline-state.json" ]]; then
   POINTER_OK=0
   if [[ -n "$TOOLS_DIR" && -x "$TOOLS_DIR/pipeline-pointer-valid.sh" ]]; then
@@ -425,7 +440,7 @@ def build_antigravity_plan(shared: set[str]) -> dict[str, tuple[bytes, int]]:
     return plan
 
 
-def build_codex_plan(shared: set[str]) -> tuple[dict[str, tuple[bytes, int]], dict[str, tuple[bytes, int]]]:
+def build_codex_plan(shared: set[str], codex_rules_dir: pathlib.Path | None = None) -> tuple[dict[str, tuple[bytes, int]], dict[str, tuple[bytes, int]]]:
     skills_plan: dict[str, tuple[bytes, int]] = {}
     for sd in sorted((ROOT / "skills").iterdir()):
         if not sd.is_dir() or sd.name.startswith(".") or sd.name in shared:
@@ -436,7 +451,10 @@ def build_codex_plan(shared: set[str]) -> tuple[dict[str, tuple[bytes, int]], di
     for cf in sorted((ROOT / "commands").glob("*.md")):
         sname = f"dp-{cf.stem}"
         skills_plan[f"{sname}/SKILL.md"] = (
-            convert_command_skill(cf.read_text(encoding="utf-8"), sname, f"commands/{cf.name}", "codex").encode("utf-8"),
+            convert_command_skill(
+                cf.read_text(encoding="utf-8"), sname, f"commands/{cf.name}", "codex",
+                rules_dir=codex_rules_dir,
+            ).encode("utf-8"),
             0o644,
         )
 
@@ -451,7 +469,7 @@ def build_codex_plan(shared: set[str]) -> tuple[dict[str, tuple[bytes, int]], di
             0o644,
         )
     }
-    for rel in ("docs/RULES.md", "recipes/recipes.json"):
+    for rel in ("docs/RULES.md", "docs/WORKFLOW_ROUTES.md", "docs/DELIVERY_EVIDENCE.md", "recipes/recipes.json"):
         src = ROOT / rel
         if src.is_file():
             rules_plan[rel] = (src.read_bytes(), 0o644)
@@ -584,7 +602,7 @@ def main(argv=None) -> int:
     if "codex" in targets:
         cs_dir = pathlib.Path(args.codex_skills_dir)
         cr_dir = pathlib.Path(args.codex_rules_dir)
-        s_plan, r_plan = build_codex_plan(shared)
+        s_plan, r_plan = build_codex_plan(shared, codex_rules_dir=cr_dir)
         c1, u1, r1, cf1 = apply_managed_plan(cs_dir, s_plan, check=args.check, dry_run=args.dry_run, adopt=args.adopt)
         c2, u2, r2, cf2 = apply_managed_plan(cr_dir, r_plan, check=args.check, dry_run=args.dry_run, adopt=args.adopt)
         all_conflicts.extend(cf1 + cf2)

@@ -222,20 +222,24 @@ def commit_subject(cmd: str) -> str:
     return "(message from editor or file)"
 
 
-def decode_codex_output(out) -> tuple[str, bool]:
-    """Extract unescaped text and structured error status from Codex tool output."""
+def decode_codex_output(out) -> tuple[str, bool, bool]:
+    """Extract unescaped text, error status, and whether a command is still running."""
     parts: list[str] = []
     is_err = False
+    is_running = False
 
     def inspect_text(s: str) -> None:
-        nonlocal is_err
+        nonlocal is_err, is_running
         parts.append(s)
         st = s.strip()
         if st.startswith("{") and st.endswith("}"):
             try:
                 obj = json.loads(st)
-                if isinstance(obj, dict) and obj.get("exit_code") not in (None, 0):
-                    is_err = True
+                if isinstance(obj, dict):
+                    if obj.get("exit_code") not in (None, 0):
+                        is_err = True
+                    elif obj.get("session_id") is not None and obj.get("exit_code") is None:
+                        is_running = True
             except ValueError:
                 pass
 
@@ -244,6 +248,8 @@ def decode_codex_output(out) -> tuple[str, bool]:
     elif isinstance(out, dict):
         if out.get("exit_code") not in (None, 0):
             is_err = True
+        elif out.get("session_id") is not None and out.get("exit_code") is None:
+            is_running = True
         if isinstance(out.get("output"), str):
             inspect_text(out["output"])
         elif isinstance(out.get("text"), str):
@@ -270,7 +276,9 @@ def decode_codex_output(out) -> tuple[str, bool]:
     if not is_err:
         if EXIT_CODE_NONZERO_RX.search(text) or re.search(r'"exit_code"\s*:\s*[1-9]\d*', text):
             is_err = True
-    return text, is_err
+        elif re.search(r"Process running with session ID\s+\d+", text, re.IGNORECASE):
+            is_running = True
+    return text, is_err, is_running
 
 
 def project_of_cwd(cwd: str) -> str:
@@ -294,8 +302,31 @@ def project_of_cwd(cwd: str) -> str:
     return base.lower() if base and not base.startswith(".") else "misc"
 
 
+def load_config_env(lw_home: str) -> dict[str, str]:
+    """Read key=value entries from $LW_HOME/config.env (without overriding os.environ)."""
+    out: dict[str, str] = {}
+    path = os.path.join(lw_home, "config.env")
+    if not os.path.isfile(path):
+        return out
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for raw in fh:
+                line = raw.split("#", 1)[0].strip()
+                if not line or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip().strip("\"'")
+                if k:
+                    out[k] = v
+    except OSError:
+        pass
+    return out
+
+
 def resolve_sources(cli_sources: str | None) -> list[str]:
-    raw = cli_sources if cli_sources is not None else os.environ.get("LW_SOURCES")
+    cfg_env = load_config_env(LW_HOME)
+    raw = cli_sources if cli_sources is not None else os.environ.get("LW_SOURCES", cfg_env.get("LW_SOURCES"))
     if raw is not None and raw.strip():
         out = []
         for s in raw.split(","):
@@ -582,7 +613,11 @@ class Burst:
                 self.tool_use({"id": call_id, "name": raw_name, "input": inp})
         elif pt in ("function_call_output", "custom_tool_call_output"):
             call_id = str(p.get("call_id") or "")
-            text, is_err = decode_codex_output(p.get("output"))
+            text, is_err, is_running = decode_codex_output(p.get("output"))
+            if is_running and not is_err:
+                # Command yielded while still running; do not record as completed/green yet
+                self.pending.pop(call_id, None)
+                return
             self.tool_result({"tool_use_id": call_id, "content": text, "is_error": is_err})
 
     def _record_antigravity(self, r: dict) -> None:
@@ -1079,13 +1114,27 @@ def main(argv=None) -> int:
         budget -= len(chunk)
         read_total += len(chunk)
         b = Burst(path, offset, cfg, cutoff=cutoff, source=source)
+        if source != "claude" and cur:
+            if cur.get("session"):
+                b.session = cur["session"]
+            if cur.get("project") and cur["project"] != "misc":
+                b.project = cur["project"]
+            if cur.get("branch"):
+                b.branch = cur["branch"]
         for rec in iter_records(chunk, source=source):
             if source == "claude" and rec.get("isSidechain") and not a.include_subagents:
                 continue
             b.record(rec)
         if b.significant():
             bursts.append(b)
-        new_cursors[path] = {"ino": st.st_ino, "offset": offset + len(chunk)}
+        entry_cur = {"ino": st.st_ino, "offset": offset + len(chunk)}
+        if source != "claude":
+            entry_cur["session"] = b.session
+            if b.project != "misc":
+                entry_cur["project"] = b.project
+            if b.branch:
+                entry_cur["branch"] = b.branch
+        new_cursors[path] = entry_cur
 
     # prune cursors of deleted files
     new_cursors = {p: c for p, c in new_cursors.items() if os.path.exists(p)}

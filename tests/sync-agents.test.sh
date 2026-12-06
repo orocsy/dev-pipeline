@@ -69,7 +69,11 @@ assert (cs / "dp-seo/SKILL.md").is_file()
 assert not (cs / "excalidraw-diagram-generator").exists(), "shared skill should be skipped in codex"
 assert (cr / "AGENTS.dev-pipeline.md").is_file()
 assert (cr / "tools/run-craft-gates.sh").is_file()
-assert ".codex/dev-pipeline/tools/run-craft-gates.sh" in (cs / "dp-validate/SKILL.md").read_text()
+assert (cr / "docs/WORKFLOW_ROUTES.md").is_file()
+assert (cr / "docs/DELIVERY_EVIDENCE.md").is_file()
+assert f"{cr}/tools/run-craft-gates.sh" in (cs / "dp-validate/SKILL.md").read_text()
+assert f"{cr}/docs/WORKFLOW_ROUTES.md" in (cs / "dp-seo/SKILL.md").read_text()
+assert "../dp-perf/SKILL.md" in (cs / "dp-seo/SKILL.md").read_text()
 
 # Behavioral test of generated Antigravity hooks
 def run_hook(name, payload):
